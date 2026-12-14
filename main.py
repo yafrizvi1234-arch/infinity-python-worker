@@ -1,6 +1,6 @@
 import os
-import uuid
 import time
+import urllib.parse
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel
 from curl_cffi import requests
@@ -13,14 +13,12 @@ class VisitRequest(BaseModel):
 
 @app.post("/visit")
 def visit_target(req: VisitRequest, x_api_key: str = Header(None)):
-    # API Key চেক
     if x_api_key != os.getenv("WORKER_API_KEY"):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    # প্রক্সি সেটআপ (প্রতি রিকোয়েস্টে নতুন সেশন তৈরি হবে)
-    session_id = str(uuid.uuid4())[:8]
-    proxy_user = f"{os.getenv('PROXY_USERNAME')}-country-{req.countryCode.lower()}-session-{session_id}"
-    proxy_pass = os.getenv('PROXY_PASSWORD')
+    # ইউজারনেমে কমা (,) থাকায় URL-encode করা হচ্ছে যাতে প্রক্সি ঠিকমতো রিড করে
+    proxy_user = urllib.parse.quote(os.getenv('PROXY_USERNAME', ''), safe='')
+    proxy_pass = urllib.parse.quote(os.getenv('PROXY_PASSWORD', ''), safe='')
     proxy_host = os.getenv('PROXY_HOST')
     proxy_port = os.getenv('PROXY_PORT')
     
@@ -28,20 +26,32 @@ def visit_target(req: VisitRequest, x_api_key: str = Header(None)):
     start_time = time.time()
 
     try:
-        # curl_cffi দিয়ে রিকোয়েস্ট (Chrome 110 এর ফিঙ্গারপ্রিন্ট ব্যবহার করবে)
         res = requests.get(
             req.targetUrl,
             proxies={"http": proxy_url, "https": proxy_url},
-            impersonate="chrome110", 
-            timeout=30,
+            impersonate="chrome110",
+            headers={
+                "Connection": "close"  # প্রতিবার নতুন TCP কানেকশন -> নতুন আইপি
+            },
+            timeout=40,
             allow_redirects=True
         )
         
         latency = int((time.time() - start_time) * 1000)
+        
+        # টেস্ট করার জন্য ipwho.is ব্যবহার করলে আইপি ডিটেইলস দেখাবে
+        debug_info = "Hidden"
+        if "ipwho.is" in req.targetUrl:
+            try:
+                debug_info = res.json()
+            except Exception:
+                debug_info = res.text
+
         return {
             "status": "success",
             "httpStatus": res.status_code,
-            "latencyMs": latency
+            "latencyMs": latency,
+            "proxy_ip_details": debug_info
         }
     except Exception as e:
         return {

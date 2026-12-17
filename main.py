@@ -1,12 +1,13 @@
+import hmac
+import logging
 import os
 import time
 import urllib.parse
-import logging
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Header, Query
-from pydantic import BaseModel
 from curl_cffi import requests
+from fastapi import FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,6 +21,12 @@ app = FastAPI(title="Rainproxy Python Worker")
 class VisitRequest(BaseModel):
     targetUrl: str
     countryCode: str = "US"
+
+
+def _verify_worker_key(provided: Optional[str], configured: Optional[str]) -> bool:
+    if not provided or not configured:
+        return False
+    return hmac.compare_digest(provided.strip(), configured.strip())
 
 
 def _build_proxy_url(user: str, password: str, host: str, port: str, encode: bool) -> str:
@@ -36,13 +43,15 @@ def _candidate_usernames(base_user: str, country_code: str) -> list[Tuple[str, s
     candidates: list[Tuple[str, str]] = []
     cc = (country_code or "US").strip().lower()
 
-    candidates.append(("raw-user", base_user))
-
+    # Try geo-targeted username FIRST so multi-country usernames do not override requested countryCode.
     if "-country-" in base_user:
         prefix = base_user.split("-country-")[0]
         candidates.append(("single-country", f"{prefix}-country-{cc}"))
     else:
         candidates.append(("append-country", f"{base_user}-country-{cc}"))
+
+    # Keep raw base username strictly as fallback if single-country auth is rejected.
+    candidates.append(("raw-user", base_user))
 
     seen = set()
     unique: list[Tuple[str, str]] = []
@@ -75,7 +84,7 @@ def _extract_ip_details(res: Any, is_ip_check: bool) -> Any:
             return None
 
 
-def _do_get(target_url: str, proxy_url: str, timeout: int = 45):
+def _do_get(target_url: str, proxy_url: str, timeout: int = 20):
     return requests.get(
         target_url,
         proxies={"http": proxy_url, "https": proxy_url},
@@ -108,7 +117,11 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             detail="Proxy env missing: PROXY_HOST/PORT/USERNAME/PASSWORD.",
         )
 
-    target_url = target_url.strip()
+    target_url = (target_url or "").strip()
+    parsed = urllib.parse.urlparse(target_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="targetUrl must be a valid http(s) URL.")
+
     country_code = (country_code or "US").strip().upper()
     is_ip_check = ("ipwho.is" in target_url) or ("ipapi.co" in target_url)
 
@@ -138,7 +151,6 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
 
             details = _extract_ip_details(res, is_ip_check)
             logger.info("Success mode=%s status=%s latency=%sms", mode, res.status_code, latency)
-
             return {
                 "status": "success",
                 "httpStatus": res.status_code,
@@ -173,18 +185,31 @@ def root() -> Dict[str, Any]:
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
-    return {"ok": True}
+    return {
+        "ok": True,
+        "service": "rainproxy-python-worker",
+        "has_proxy_env": bool(
+            os.getenv("PROXY_HOST")
+            and os.getenv("PROXY_PORT")
+            and os.getenv("PROXY_USERNAME")
+            and os.getenv("PROXY_PASSWORD")
+        ),
+        "worker_api_key_configured": bool(os.getenv("WORKER_API_KEY")),
+    }
 
 
-# মোবাইল ব্রাউজার থেকে সরাসরি টেস্ট করার GET রুট
 @app.get("/test-rainproxy")
 def test_rainproxy(
     key: str = Query(default=""),
     country: str = Query(default="US"),
     target: str = Query(default="https://ipwho.is/"),
+    x_api_key: Optional[str] = Header(default=None),
 ):
     configured_key = os.getenv("WORKER_API_KEY")
-    if not configured_key or key != configured_key:
+    if not configured_key:
+        raise HTTPException(status_code=500, detail="WORKER_API_KEY not configured.")
+    provided_key = x_api_key or key
+    if not _verify_worker_key(provided_key, configured_key):
         raise HTTPException(status_code=401, detail="Unauthorized (wrong key)")
     return run_visit(target, country)
 
@@ -194,12 +219,13 @@ def visit_target(req: VisitRequest, x_api_key: Optional[str] = Header(default=No
     configured_key = os.getenv("WORKER_API_KEY")
     if not configured_key:
         raise HTTPException(status_code=500, detail="WORKER_API_KEY not configured.")
-    if x_api_key != configured_key:
+    if not _verify_worker_key(x_api_key, configured_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return run_visit(req.targetUrl, req.countryCode)
 
 
 if __name__ == "__main__":
     import uvicorn
+
     port = int(os.getenv("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)

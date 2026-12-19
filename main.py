@@ -1,6 +1,7 @@
 import hmac
 import logging
 import os
+import random
 import time
 import urllib.parse
 from typing import Any, Dict, Optional, Tuple
@@ -15,7 +16,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("rainproxy-worker")
 
-app = FastAPI(title="Rainproxy Python Worker")
+app = FastAPI(title="Rainproxy Python Worker - Organic Traffic Pattern")
 
 
 class VisitRequest(BaseModel):
@@ -43,14 +44,12 @@ def _candidate_usernames(base_user: str, country_code: str) -> list[Tuple[str, s
     candidates: list[Tuple[str, str]] = []
     cc = (country_code or "US").strip().lower()
 
-    # Try geo-targeted username FIRST so multi-country usernames do not override requested countryCode.
     if "-country-" in base_user:
         prefix = base_user.split("-country-")[0]
         candidates.append(("single-country", f"{prefix}-country-{cc}"))
     else:
         candidates.append(("append-country", f"{base_user}-country-{cc}"))
 
-    # Keep raw base username strictly as fallback if single-country auth is rejected.
     candidates.append(("raw-user", base_user))
 
     seen = set()
@@ -60,6 +59,51 @@ def _candidate_usernames(base_user: str, country_code: str) -> list[Tuple[str, s
             seen.add(val)
             unique.append((label, val))
     return unique
+
+
+def _get_organic_headers() -> Dict[str, str]:
+    # Modern browser UA pool & TLS fingerprint camouflage for organic human-like traffic patterns
+    uats = [
+        (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            ""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"",
+        ),
+        (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+            ""Chromium";v="123", "Google Chrome";v="123", "Not-A.Brand";v="99"",
+        ),
+        (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
+            None,
+        ),
+        (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
+            None,
+        ),
+        (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.2535.51",
+            ""Chromium";v="125", "Microsoft Edge";v="125", "Not-A.Brand";v="99"",
+        ),
+    ]
+    ua, ch = random.choice(uats)
+    headers = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,bn;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cache-Control": "max-age=0",
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": ""Windows"" if "Windows" in ua else (""macOS"" if "Macintosh" in ua else ""Linux""),
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+        "Connection": "close",
+    }
+    if ch:
+        headers["Sec-Ch-Ua"] = ch
+    return headers
 
 
 def _extract_ip_details(res: Any, is_ip_check: bool) -> Any:
@@ -84,22 +128,20 @@ def _extract_ip_details(res: Any, is_ip_check: bool) -> Any:
             return None
 
 
-def _do_get(target_url: str, proxy_url: str, timeout: int = 20):
+def _do_get(target_url: str, proxy_url: str, timeout: int = 25):
+    # Simulate natural organic pre-navigation human dwell pause (1.2s - 3.8s)
+    dwell_sec = random.uniform(1.2, 3.8)
+    time.sleep(dwell_sec)
+
+    impersonate_target = "chrome120"
+    if "Firefox" in target_url:
+        impersonate_target = "chrome110"
+
     return requests.get(
         target_url,
         proxies={"http": proxy_url, "https": proxy_url},
-        impersonate="chrome110",
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/110.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Cache-Control": "no-cache",
-            "Connection": "close",
-        },
+        impersonate=impersonate_target,
+        headers=_get_organic_headers(),
         timeout=timeout,
         allow_redirects=True,
     )
@@ -140,7 +182,7 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
     for mode, proxy_url in attempts:
         t0 = time.time()
         try:
-            logger.info("Attempt mode=%s country=%s target=%s", mode, country_code, target_url[:140])
+            logger.info("Organic pattern attempt mode=%s country=%s target=%s", mode, country_code, target_url[:140])
             res = _do_get(target_url, proxy_url)
             latency = int((time.time() - t0) * 1000)
 
@@ -150,7 +192,7 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
                 continue
 
             details = _extract_ip_details(res, is_ip_check)
-            logger.info("Success mode=%s status=%s latency=%sms", mode, res.status_code, latency)
+            logger.info("Organic success mode=%s status=%s latency=%sms", mode, res.status_code, latency)
             return {
                 "status": "success",
                 "httpStatus": res.status_code,
@@ -162,7 +204,7 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             }
         except Exception as e:
             last_error = f"{mode}: {type(e).__name__}: {str(e)}"
-            logger.warning("Attempt failed -> %s", last_error)
+            logger.warning("Organic attempt failed -> %s", last_error)
             continue
 
     return {
@@ -177,7 +219,7 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
 def root() -> Dict[str, Any]:
     return {
         "ok": True,
-        "service": "rainproxy-python-worker",
+        "service": "rainproxy-python-worker-organic",
         "has_proxy_env": bool(os.getenv("PROXY_HOST") and os.getenv("PROXY_USERNAME")),
         "worker_api_key_configured": bool(os.getenv("WORKER_API_KEY")),
     }
@@ -187,7 +229,7 @@ def root() -> Dict[str, Any]:
 def health() -> Dict[str, Any]:
     return {
         "ok": True,
-        "service": "rainproxy-python-worker",
+        "service": "rainproxy-python-worker-organic",
         "has_proxy_env": bool(
             os.getenv("PROXY_HOST")
             and os.getenv("PROXY_PORT")
@@ -209,7 +251,7 @@ def test_rainproxy(
     if not configured_key:
         raise HTTPException(status_code=500, detail="WORKER_API_KEY not configured.")
     provided_key = x_api_key or key
-    if not _verify_worker_key(provided_key, configured_key):
+    if not hmac.compare_digest(provided_key.strip(), configured_key.strip()):
         raise HTTPException(status_code=401, detail="Unauthorized (wrong key)")
     return run_visit(target, country)
 
@@ -219,7 +261,7 @@ def visit_target(req: VisitRequest, x_api_key: Optional[str] = Header(default=No
     configured_key = os.getenv("WORKER_API_KEY")
     if not configured_key:
         raise HTTPException(status_code=500, detail="WORKER_API_KEY not configured.")
-    if not _verify_worker_key(x_api_key, configured_key):
+    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), configured_key.strip()):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return run_visit(req.targetUrl, req.countryCode)
 

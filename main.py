@@ -66,11 +66,11 @@ def _get_organic_headers() -> Dict[str, str]:
     uats = [
         (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            ""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"",
+            '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
         ),
         (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-            ""Chromium";v="123", "Google Chrome";v="123", "Not-A.Brand";v="99"",
+            '"Chromium";v="123", "Google Chrome";v="123", "Not-A.Brand";v="99"',
         ),
         (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
@@ -82,10 +82,18 @@ def _get_organic_headers() -> Dict[str, str]:
         ),
         (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.2535.51",
-            ""Chromium";v="125", "Microsoft Edge";v="125", "Not-A.Brand";v="99"",
+            '"Chromium";v="125", "Microsoft Edge";v="125", "Not-A.Brand";v="99"',
         ),
     ]
     ua, ch = random.choice(uats)
+
+    if "Windows" in ua:
+        platform = '"Windows"'
+    elif "Macintosh" in ua:
+        platform = '"macOS"'
+    else:
+        platform = '"Linux"'
+
     headers = {
         "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -93,7 +101,7 @@ def _get_organic_headers() -> Dict[str, str]:
         "Accept-Encoding": "gzip, deflate, br",
         "Cache-Control": "max-age=0",
         "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": ""Windows"" if "Windows" in ua else (""macOS"" if "Macintosh" in ua else ""Linux""),
+        "Sec-Ch-Ua-Platform": platform,
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "cross-site",
@@ -182,7 +190,12 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
     for mode, proxy_url in attempts:
         t0 = time.time()
         try:
-            logger.info("Organic pattern attempt mode=%s country=%s target=%s", mode, country_code, target_url[:140])
+            logger.info(
+                "Organic pattern attempt mode=%s country=%s target=%s",
+                mode,
+                country_code,
+                target_url[:140],
+            )
             res = _do_get(target_url, proxy_url)
             latency = int((time.time() - t0) * 1000)
 
@@ -192,7 +205,12 @@ def run_visit(target_url: str, country_code: str) -> Dict[str, Any]:
                 continue
 
             details = _extract_ip_details(res, is_ip_check)
-            logger.info("Organic success mode=%s status=%s latency=%sms", mode, res.status_code, latency)
+            logger.info(
+                "Organic success mode=%s status=%s latency=%sms",
+                mode,
+                res.status_code,
+                latency,
+            )
             return {
                 "status": "success",
                 "httpStatus": res.status_code,

@@ -138,9 +138,10 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
 
     try:
         start_kwargs: Dict[str, Any] = {
-            "headless": True,
+            "headless": False,
             "sandbox": False,
             "browser_args": [
+                "--headless=new",
                 f"--proxy-server=http://{PROXY_HOST}:{PROXY_PORT}",
                 "--proxy-bypass-list=<-loopback>",
                 "--no-sandbox",

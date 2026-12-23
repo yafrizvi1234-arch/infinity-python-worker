@@ -21,9 +21,9 @@ PROXY_USER = os.getenv("PROXY_USERNAME", "").strip()
 PROXY_PASS = os.getenv("PROXY_PASSWORD", "").strip()
 WORKER_API_KEY = os.getenv("WORKER_API_KEY", "").strip()
 MAX_CONCURRENT = max(1, int(os.getenv("PROXY_MAX_CONCURRENT", "1")))
+VISIT_TIMEOUT_SEC = max(15, int(os.getenv("VISIT_TIMEOUT_SEC", "45")))
 _semaphore = asyncio.Semaphore(MAX_CONCURRENT)
 
-# Matches the exact 20 countries configured in infinity-rewards-fihc
 COUNTRY_TZ = {
     "US": "America/New_York",
     "AE": "Asia/Dubai",
@@ -51,6 +51,10 @@ COUNTRY_TZ = {
 class VisitRequest(BaseModel):
     targetUrl: str
     countryCode: str = "US"
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)
 
 
 def _build_proxy_user(country_code: str) -> str:
@@ -92,44 +96,43 @@ def _verify_worker_key(provided: Optional[str]) -> bool:
 
 
 async def _setup_proxy_auth(tab, username: str, password: str) -> None:
-    """Attach CDP proxy 407 authentication handler to an active nodriver tab."""
+    """Attach non-blocking CDP proxy auth handlers to an active nodriver tab."""
     if tab is None or not hasattr(tab, "add_handler") or not hasattr(tab, "send"):
         return
 
-    async def handler(event: cdp_fetch.AuthRequired) -> None:
-        try:
-            await tab.send(
-                cdp_fetch.continue_with_auth(
-                    request_id=event.request_id,
-                    auth_challenge_response=cdp_fetch.AuthChallengeResponse(
-                        response=cdp_fetch.AuthChallengeResponseResponse.PROVIDE_CREDENTIALS,
-                        username=username,
-                        password=password,
-                    ),
+    async def on_auth_required(event: cdp_fetch.AuthRequired) -> None:
+        async def _respond() -> None:
+            try:
+                await tab.send(
+                    cdp_fetch.continue_with_auth(
+                        request_id=event.request_id,
+                        auth_challenge_response=cdp_fetch.AuthChallengeResponse(
+                            response=cdp_fetch.AuthChallengeResponseResponse.PROVIDE_CREDENTIALS,
+                            username=username,
+                            password=password,
+                        ),
+                    )
                 )
-            )
-        except Exception as e:
-            print(f"[auth] failed: {e}")
+            except Exception as e:
+                _log(f"[auth] continue_with_auth failed: {e}")
 
-    tab.add_handler(cdp_fetch.AuthRequired, handler)
+        asyncio.create_task(_respond())
+
+    async def on_request_paused(event: cdp_fetch.RequestPaused) -> None:
+        async def _resume() -> None:
+            try:
+                await tab.send(cdp_fetch.continue_request(request_id=event.request_id))
+            except Exception as e:
+                _log(f"[auth] continue_request failed: {e}")
+
+        asyncio.create_task(_resume())
+
+    tab.add_handler(cdp_fetch.AuthRequired, on_auth_required)
+    tab.add_handler(cdp_fetch.RequestPaused, on_request_paused)
     await tab.send(cdp_fetch.enable(handle_auth_requests=True))
 
 
-async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
-    if not _has_proxy_config():
-        raise HTTPException(
-            status_code=500,
-            detail="Proxy env missing: PROXY_HOST/PORT/USERNAME/PASSWORD.",
-        )
-    if not _is_valid_target_url(target_url):
-        raise HTTPException(
-            status_code=400,
-            detail="targetUrl must be a valid http(s) URL.",
-        )
-
-    cc = (country_code or "US").strip().upper()
-    if cc not in COUNTRY_TZ:
-        cc = "US"
+async def _run_browser_visit(target_url: str, cc: str) -> Dict[str, Any]:
     proxy_user = _build_proxy_user(cc)
     tz = COUNTRY_TZ[cc]
     chrome_path = shutil.which("google-chrome") or shutil.which("chromium")
@@ -137,6 +140,7 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
     browser = None
 
     try:
+        _log(f"[visit] start country={cc} target={target_url}")
         start_kwargs: Dict[str, Any] = {
             "headless": False,
             "sandbox": False,
@@ -156,16 +160,19 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             start_kwargs["browser_executable_path"] = chrome_path
 
         browser = await uc.start(**start_kwargs)
+        _log("[visit] chrome started")
         tab = getattr(browser, "main_tab", None) or await browser.get("about:blank")
         await tab.sleep(0.5)
 
         await _setup_proxy_auth(tab, proxy_user, PROXY_PASS)
+        _log("[visit] cdp auth enabled")
 
         try:
             await tab.send(cdp_emulation.set_timezone_override(timezone_id=tz))
         except Exception as e:
-            print(f"[tz] override failed: {e}")
+            _log(f"[tz] override failed: {e}")
 
+        _log(f"[visit] navigating to {target_url}")
         tab = await browser.get(target_url)
         await tab.sleep(3)
         try:
@@ -180,19 +187,25 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
         await tab.sleep(2)
 
         exit_ip = None
-        http_status = 200
-        try:
-            ip_tab = await browser.get("https://ipwho.is/")
-            await ip_tab.sleep(1)
-            ip_html = await ip_tab.get_content()
-            exit_ip = _extract_ip(ip_html)
-        except Exception as e:
-            print(f"[exit-ip] failed: {e}")
+        if "ipwho.is" in target_url:
+            try:
+                exit_ip = _extract_ip(await tab.get_content())
+            except Exception as e:
+                _log(f"[exit-ip] self-extract failed: {e}")
+        else:
+            try:
+                ip_tab = await browser.get("https://ipwho.is/")
+                await ip_tab.sleep(1)
+                ip_html = await ip_tab.get_content()
+                exit_ip = _extract_ip(ip_html)
+            except Exception as e:
+                _log(f"[exit-ip] failed: {e}")
 
         latency = int((time.time() - started) * 1000)
+        _log(f"[visit] success latencyMs={latency} exitIp={exit_ip}")
         return {
             "status": "success",
-            "httpStatus": http_status,
+            "httpStatus": 200,
             "latencyMs": latency,
             "exitIp": exit_ip,
             "countryRequested": cc,
@@ -200,14 +213,14 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
         }
     except Exception as e:
         latency = int((time.time() - started) * 1000)
-        print(f"[visit] failed: {e}")
+        _log(f"[visit] failed latencyMs={latency} err={type(e).__name__}: {e}")
         return {
             "status": "failed",
             "httpStatus": 0,
             "latencyMs": latency,
             "exitIp": None,
             "countryRequested": cc,
-            "error": str(e),
+            "error": f"{type(e).__name__}: {e}",
             "finalUrl": target_url,
         }
     finally:
@@ -215,10 +228,46 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             if browser is not None:
                 browser.stop()
         except Exception as e:
-            print(f"[stop] failed: {e}")
+            _log(f"[stop] failed: {e}")
 
 
-@app.get("/")
+async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
+    if not _has_proxy_config():
+        raise HTTPException(
+            status_code=500,
+            detail="Proxy env missing: PROXY_HOST/PORT/USERNAME/PASSWORD.",
+        )
+    if not _is_valid_target_url(target_url):
+        raise HTTPException(
+            status_code=400,
+            detail="targetUrl must be a valid http(s) URL.",
+        )
+
+    cc = (country_code or "US").strip().upper()
+    if cc not in COUNTRY_TZ:
+        cc = "US"
+
+    started = time.time()
+    try:
+        return await asyncio.wait_for(
+            _run_browser_visit(target_url, cc),
+            timeout=VISIT_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        latency = int((time.time() - started) * 1000)
+        _log(f"[visit] timeout after {latency}ms")
+        return {
+            "status": "failed",
+            "httpStatus": 504,
+            "latencyMs": latency,
+            "exitIp": None,
+            "countryRequested": cc,
+            "error": f"Worker visit timed out after {VISIT_TIMEOUT_SEC}s.",
+            "finalUrl": target_url,
+        }
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root() -> Dict[str, Any]:
     return {"ok": True, "service": "infinity-browser-worker-nodriver"}
 

@@ -3,6 +3,8 @@ import hmac
 import os
 import re
 import shutil
+import signal
+import tempfile
 import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -22,6 +24,7 @@ PROXY_PASS = os.getenv("PROXY_PASSWORD", "").strip()
 WORKER_API_KEY = os.getenv("WORKER_API_KEY", "").strip()
 MAX_CONCURRENT = max(1, int(os.getenv("PROXY_MAX_CONCURRENT", "1")))
 VISIT_TIMEOUT_SEC = max(15, int(os.getenv("VISIT_TIMEOUT_SEC", "45")))
+COOLDOWN_AFTER_VISIT_SEC = max(1.0, float(os.getenv("COOLDOWN_AFTER_VISIT_SEC", "1")))
 _semaphore = asyncio.Semaphore(MAX_CONCURRENT)
 
 COUNTRY_TZ = {
@@ -55,6 +58,31 @@ class VisitRequest(BaseModel):
 
 def _log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _cleanup_stray_chrome() -> None:
+    """Kill leftover headless Chrome processes without needing procps/pkill."""
+    if MAX_CONCURRENT != 1:
+        return
+    my_pid = os.getpid()
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read().decode("utf-8", errors="ignore")
+                if ("chrome" in cmd or "chromium" in cmd) and (
+                    "--headless" in cmd or "--remote-debugging-port" in cmd
+                ):
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                continue
+    except Exception:
+        pass
 
 
 def _build_proxy_user(country_code: str) -> str:
@@ -138,12 +166,15 @@ async def _run_browser_visit(target_url: str, cc: str) -> Dict[str, Any]:
     chrome_path = shutil.which("google-chrome") or shutil.which("chromium")
     started = time.time()
     browser = None
+    user_data_dir = tempfile.mkdtemp(prefix="ir_chrome_")
 
     try:
+        _cleanup_stray_chrome()
         _log(f"[visit] start country={cc} target={target_url}")
         start_kwargs: Dict[str, Any] = {
             "headless": False,
             "sandbox": False,
+            "user_data_dir": user_data_dir,
             "browser_args": [
                 "--headless=new",
                 f"--proxy-server=http://{PROXY_HOST}:{PROXY_PORT}",
@@ -152,6 +183,16 @@ async def _run_browser_visit(target_url: str, cc: str) -> Dict[str, Any]:
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
+                "--no-zygote",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-crash-reporter",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--mute-audio",
+                "--renderer-process-limit=1",
+                "--js-flags=--max-old-space-size=192",
                 "--disable-blink-features=AutomationControlled",
                 "--lang=en-US",
             ],
@@ -229,6 +270,14 @@ async def _run_browser_visit(target_url: str, cc: str) -> Dict[str, Any]:
                 browser.stop()
         except Exception as e:
             _log(f"[stop] failed: {e}")
+        try:
+            proc = getattr(browser, "_process", None)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        _cleanup_stray_chrome()
+        shutil.rmtree(user_data_dir, ignore_errors=True)
 
 
 async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
@@ -254,6 +303,7 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             timeout=VISIT_TIMEOUT_SEC,
         )
     except asyncio.TimeoutError:
+        _cleanup_stray_chrome()
         latency = int((time.time() - started) * 1000)
         _log(f"[visit] timeout after {latency}ms")
         return {
@@ -265,6 +315,14 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             "error": f"Worker visit timed out after {VISIT_TIMEOUT_SEC}s.",
             "finalUrl": target_url,
         }
+
+
+async def _run_queued_visit(target_url: str, country_code: str) -> Dict[str, Any]:
+    async with _semaphore:
+        try:
+            return await _do_visit(target_url, country_code)
+        finally:
+            await asyncio.sleep(COOLDOWN_AFTER_VISIT_SEC)
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -284,6 +342,7 @@ async def health() -> Dict[str, Any]:
         "has_proxy_env": has_proxy,
         "worker_api_key_configured": has_key,
         "maxConcurrent": MAX_CONCURRENT,
+        "cooldownSec": COOLDOWN_AFTER_VISIT_SEC,
     }
 
 
@@ -296,8 +355,7 @@ async def test_rainproxy(
 ):
     if not _verify_worker_key(x_api_key or key):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    async with _semaphore:
-        return await _do_visit(target, country)
+    return await _run_queued_visit(target, country)
 
 
 @app.post("/visit")
@@ -307,8 +365,7 @@ async def visit_target(
 ):
     if not _verify_worker_key(x_api_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    async with _semaphore:
-        return await _do_visit(req.targetUrl, req.countryCode)
+    return await _run_queued_visit(req.targetUrl, req.countryCode)
 
 
 if __name__ == "__main__":

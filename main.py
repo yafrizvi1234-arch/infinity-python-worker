@@ -1,13 +1,15 @@
 import asyncio
-import json
+import hmac
 import os
 import re
+import shutil
 import time
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import nodriver as uc
-from nodriver.cdp import fetch as cdp_fetch
 from nodriver.cdp import emulation as cdp_emulation
+from nodriver.cdp import fetch as cdp_fetch
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
@@ -18,18 +20,17 @@ PROXY_PORT = os.getenv("PROXY_PORT", "").strip()
 PROXY_USER = os.getenv("PROXY_USERNAME", "").strip()
 PROXY_PASS = os.getenv("PROXY_PASSWORD", "").strip()
 WORKER_API_KEY = os.getenv("WORKER_API_KEY", "").strip()
-MAX_CONCURRENT = int(os.getenv("PROXY_MAX_CONCURRENT", "1"))
-
+MAX_CONCURRENT = max(1, int(os.getenv("PROXY_MAX_CONCURRENT", "1")))
 _semaphore = asyncio.Semaphore(MAX_CONCURRENT)
 
-# Country code → Chrome timezone (geo-consistency for anti-bot)
+# Matches the exact 20 countries configured in infinity-rewards-fihc
 COUNTRY_TZ = {
     "US": "America/New_York",
+    "AE": "Asia/Dubai",
     "GB": "Europe/London",
     "CA": "America/Toronto",
     "AU": "Australia/Sydney",
     "DE": "Europe/Berlin",
-    "FR": "Europe/Paris",
     "NL": "Europe/Amsterdam",
     "SE": "Europe/Stockholm",
     "NZ": "Pacific/Auckland",
@@ -44,7 +45,6 @@ COUNTRY_TZ = {
     "JP": "Asia/Tokyo",
     "SG": "Asia/Singapore",
     "MM": "Asia/Yangon",
-    "AE": "Asia/Dubai",
 }
 
 
@@ -61,12 +61,44 @@ def _build_proxy_user(country_code: str) -> str:
     return f"{PROXY_USER}-country-{cc}"
 
 
-async def _setup_proxy_auth(browser, username: str, password: str) -> None:
-    """Handle proxy 407 authentication via CDP Fetch.authRequired."""
+def _extract_ip(html: str) -> Optional[str]:
+    try:
+        m = re.search(r'"ip"\s*:\s*"([^"]+)"', html)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _has_proxy_config() -> bool:
+    return bool(PROXY_HOST and PROXY_PORT and PROXY_USER and PROXY_PASS)
+
+
+def _is_valid_target_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _verify_worker_key(provided: Optional[str]) -> bool:
+    if not WORKER_API_KEY:
+        return True
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.strip(), WORKER_API_KEY)
+
+
+async def _setup_proxy_auth(tab, username: str, password: str) -> None:
+    """Attach CDP proxy 407 authentication handler to an active nodriver tab."""
+    if tab is None or not hasattr(tab, "add_handler") or not hasattr(tab, "send"):
+        return
 
     async def handler(event: cdp_fetch.AuthRequired) -> None:
         try:
-            await browser.connection.send(
+            await tab.send(
                 cdp_fetch.continue_with_auth(
                     request_id=event.request_id,
                     auth_challenge_response=cdp_fetch.AuthChallengeResponse(
@@ -79,36 +111,36 @@ async def _setup_proxy_auth(browser, username: str, password: str) -> None:
         except Exception as e:
             print(f"[auth] failed: {e}")
 
-    browser.connection.add_handler(cdp_fetch.AuthRequired, handler)
-    await browser.connection.send(cdp_fetch.enable(handle_auth_requests=True))
-
-
-def _extract_ip(html: str) -> Optional[str]:
-    try:
-        m = re.search(r'"ip"\s*:\s*"([^"]+)"', html)
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-    return None
+    tab.add_handler(cdp_fetch.AuthRequired, handler)
+    await tab.send(cdp_fetch.enable(handle_auth_requests=True))
 
 
 async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
-    if not all([PROXY_HOST, PROXY_PORT, PROXY_USER, PROXY_PASS]):
+    if not _has_proxy_config():
         raise HTTPException(
             status_code=500,
             detail="Proxy env missing: PROXY_HOST/PORT/USERNAME/PASSWORD.",
         )
+    if not _is_valid_target_url(target_url):
+        raise HTTPException(
+            status_code=400,
+            detail="targetUrl must be a valid http(s) URL.",
+        )
 
     cc = (country_code or "US").strip().upper()
+    if cc not in COUNTRY_TZ:
+        cc = "US"
     proxy_user = _build_proxy_user(cc)
-    tz = COUNTRY_TZ.get(cc, "America/New_York")
+    tz = COUNTRY_TZ[cc]
+    chrome_path = shutil.which("google-chrome") or shutil.which("chromium")
     started = time.time()
-
     browser = None
+
     try:
-        browser = await uc.start(
-            browser_args=[
+        start_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "sandbox": False,
+            "browser_args": [
                 f"--proxy-server=http://{PROXY_HOST}:{PROXY_PORT}",
                 "--proxy-bypass-list=<-loopback>",
                 "--no-sandbox",
@@ -118,23 +150,22 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
                 "--disable-blink-features=AutomationControlled",
                 "--lang=en-US",
             ],
-            headless=True,
-        )
+        }
+        if chrome_path:
+            start_kwargs["browser_executable_path"] = chrome_path
 
-        await _setup_proxy_auth(browser, proxy_user, PROXY_PASS)
+        browser = await uc.start(**start_kwargs)
+        tab = getattr(browser, "main_tab", None) or await browser.get("about:blank")
+        await tab.sleep(0.5)
 
-        # Match timezone to proxy country (geo-consistency)
+        await _setup_proxy_auth(tab, proxy_user, PROXY_PASS)
+
         try:
-            await browser.connection.send(
-                cdp_emulation.set_timezone_override(timezone_id=tz)
-            )
+            await tab.send(cdp_emulation.set_timezone_override(timezone_id=tz))
         except Exception as e:
             print(f"[tz] override failed: {e}")
 
-        # Navigate to target
         tab = await browser.get(target_url)
-
-        # Human-like dwell: sleep, scroll, sleep
         await tab.sleep(3)
         try:
             await tab.scroll_down(400)
@@ -147,7 +178,6 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             pass
         await tab.sleep(2)
 
-        # Check exit IP via ipwho.is
         exit_ip = None
         http_status = 200
         try:
@@ -159,7 +189,6 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             print(f"[exit-ip] failed: {e}")
 
         latency = int((time.time() - started) * 1000)
-
         return {
             "status": "success",
             "httpStatus": http_status,
@@ -168,7 +197,6 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             "countryRequested": cc,
             "finalUrl": target_url,
         }
-
     except Exception as e:
         latency = int((time.time() - started) * 1000)
         print(f"[visit] failed: {e}")
@@ -181,7 +209,6 @@ async def _do_visit(target_url: str, country_code: str) -> Dict[str, Any]:
             "error": str(e),
             "finalUrl": target_url,
         }
-
     finally:
         try:
             if browser is not None:
@@ -197,13 +224,15 @@ async def root() -> Dict[str, Any]:
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
+    has_proxy = _has_proxy_config()
+    has_key = bool(WORKER_API_KEY)
     return {
         "ok": True,
         "service": "infinity-browser-worker-nodriver",
-        "hasProxyConfig": bool(
-            PROXY_HOST and PROXY_PORT and PROXY_USER and PROXY_PASS
-        ),
-        "workerApiKeyConfigured": bool(WORKER_API_KEY),
+        "hasProxyConfig": has_proxy,
+        "workerApiKeyConfigured": has_key,
+        "has_proxy_env": has_proxy,
+        "worker_api_key_configured": has_key,
         "maxConcurrent": MAX_CONCURRENT,
     }
 
@@ -215,8 +244,7 @@ async def test_rainproxy(
     target: str = Query(default="https://ipwho.is/"),
     x_api_key: Optional[str] = Header(default=None),
 ):
-    provided = x_api_key or key
-    if WORKER_API_KEY and provided != WORKER_API_KEY:
+    if not _verify_worker_key(x_api_key or key):
         raise HTTPException(status_code=401, detail="Unauthorized")
     async with _semaphore:
         return await _do_visit(target, country)
@@ -227,7 +255,7 @@ async def visit_target(
     req: VisitRequest,
     x_api_key: Optional[str] = Header(default=None),
 ):
-    if WORKER_API_KEY and x_api_key != WORKER_API_KEY:
+    if not _verify_worker_key(x_api_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
     async with _semaphore:
         return await _do_visit(req.targetUrl, req.countryCode)

@@ -1,4 +1,4 @@
 fastapi==0.110.0
 uvicorn==0.29.0
-curl_cffi==0.6.2
+nodriver==0.38
 pydantic==2.6.4

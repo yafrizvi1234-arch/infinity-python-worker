@@ -107,7 +107,7 @@ async def _setup_proxy_auth(tab, username: str, password: str) -> None:
                     cdp_fetch.continue_with_auth(
                         request_id=event.request_id,
                         auth_challenge_response=cdp_fetch.AuthChallengeResponse(
-                            response=cdp_fetch.AuthChallengeResponseResponse.PROVIDE_CREDENTIALS,
+                            response="ProvideCredentials",
                             username=username,
                             password=password,
                         ),
